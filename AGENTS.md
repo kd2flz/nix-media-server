@@ -12,7 +12,7 @@ NixOS flake that builds and deploys multi-site media servers (Jellyfin or Emby, 
 ```bash
 nix flake show                    # Verify flake evaluates correctly
 nix flake check                   # Run flake checks
-nix eval --file . nixosConfigurations.T29769.config.system.build.toplevel.outPath
+nix eval --raw .#nixosConfigurations.<hostname>.config.system.build.toplevel.outPath
 ```
 
 ### Run all tests
@@ -24,7 +24,7 @@ Every change needs its own test; see "Testing requirements" below. **Never hardc
 
 ### Dev shell and secrets (run inside `nix develop`)
 ```bash
-nix develop                            # provides age, sops, ssh-to-age; auto-loads SOPS_AGE_KEY from ~/.ssh/sops-admin
+nix develop                            # provides age, sops, ssh-to-age; exports SOPS_AGE_SSH_PRIVATE_KEY_FILE from ~/.ssh/sops-admin (plus SOPS_AGE_KEY fallback)
 sops secrets/secrets.yaml              # edit
 sops updatekeys secrets/secrets.yaml  # re-encrypt after .sops.yaml change
 ```
@@ -86,15 +86,17 @@ sops set secrets/secrets.yaml '["emby_api_key_<suffix>"]' '"<key-from-emby-setti
 **The directory name must exactly match `networking.hostName`.** Comin on each machine polls for `nixosConfigurations.<running-hostname>` — a mismatch means the host pulls the wrong (or no) config. Use the machine's actual asset hostname (e.g. `P27691`), not a friendly alias.
 
 Every host gets the same module stack injected automatically:
-- `modules/common.nix` — SSH (key-only, no password auth), admin user, Nix GC, Podman, GNOME, `stateVersion`
-- `modules/media-server.nix` — the `services.mediaServer.*` option tree (Jellyfin/Emby, Audiobookshelf, Wizarr, Samba, Caddy, Nanitor, KACE)
-- `modules/monitoring.nix` — `services.monitoring.*` (Prometheus + Grafana + exporters + alert rules)
+- `modules/common.nix` — SSH (key-only, no password auth), admin user (no `initialPassword`), daily Nix GC, daily reboot-needed check, Podman, NetworkManager/Avahi, GNOME, `stateVersion`
+- `modules/media-server.nix` — the `services.mediaServer.*` option tree (Jellyfin/Emby, Audiobookshelf, Wizarr, Samba, Caddy, Dispatcharr EPG, live-sports-epg, Emby exporter, Nanitor, KACE)
+- `modules/monitoring.nix` — `services.monitoring.*` (Prometheus, Grafana, Alertmanager, node/smartctl/blackbox/Comin exporters, optional NVIDIA health exporter, alert rules, dashboards, optional dead-man switch)
 - `sops-nix` module with `sops.defaultSopsFile` pre-pointed at `secrets/secrets.yaml`
 - `comin` module
 - `nanitor-agent` module (from the `nanitor` flake input), exposed via a `nanitorOverlay` that adds `pkgs.nanitor-agent`
 - `kace-ampagent` module (from the `kace-ampagent` flake input), registering its own overlay for `pkgs.kace-ampagent`
 
-Host `default.nix` files therefore only need to set hostname, timezone, bootloader, `sops.age.sshKeyPaths`, and toggle `services.mediaServer.*` / `services.monitoring.enable`.
+Host `default.nix` files set hostname, timezone, bootloader, `sops.age.sshKeyPaths`, any per-host
+sops secrets, and the `services.mediaServer.*` / `services.monitoring.*` toggles. Bootloader and
+GPU specifics are host-level too.
 
 ### Comin branch mapping (critical)
 
@@ -113,7 +115,7 @@ Per-host testing branches (`testing-<hostname>`) are also supported by Comin and
 `services.mediaServer.gpu` (enum: `"intel"` / `"nvidia"` / `"none"`, default `"intel"`) is the single knob for hardware transcoding. Setting it:
 
 - **`"intel"`** — adds `intel-media-driver` to `hardware.graphics.extraPackages` (VA-API)
-- **`"nvidia"`** — loads the proprietary NVIDIA driver via `services.xserver.videoDrivers`, enables modesetting, adds the Jellyfin/Emby service user to the `video` and `render` groups (required for `/dev/dri` and `/dev/nvidia*` access), and enables `hardware.nvidia-container-toolkit` for Podman GPU passthrough via CDI. All NVIDIA `hardware.nvidia.*` options are set in the module; hosts only need to set the option. For pre-Pascal GPUs (GTX 900 or older), override `hardware.nvidia.package` to `nvidiaPackages.legacy_470` in the host's `default.nix`.
+- **`"nvidia"`** — loads the proprietary NVIDIA driver via `services.xserver.videoDrivers`, enables modesetting, adds the Jellyfin/Emby service user to the `video` and `render` groups (required for `/dev/dri` and `/dev/nvidia*` access), and enables `hardware.nvidia-container-toolkit` for Podman GPU passthrough via CDI. `hardware.nvidia.package` defaults to `nvidiaPackages.stable`; Pascal hosts (GTX 10xx) override it with `nvidiaPackages.legacy_580`, and pre-Pascal hosts (GTX 900 or older) use `nvidiaPackages.legacy_470` in the host's `default.nix`.
 - **`"none"`** — software transcode only
 
 ### BTRFS RAID1 for media storage
@@ -125,13 +127,13 @@ For hosts with two drives mirroring `/srv/media`:
 
 ### Caddy vhosts are conditionally rendered
 
-`modules/media-server.nix` builds Caddy's `extraConfig` by string-concatenating site blocks gated on each service toggle (`cfg.wizarr.enable`, `cfg.audiobookshelf.enable`, `config.services.monitoring.enable`). Vhosts are always `<service>.${cfg.domainBase}` and always `tls internal`. If you add a new web-facing service, add its block here — there is no abstraction to extend.
+`modules/media-server.nix` builds Caddy's `extraConfig` by string-concatenating site blocks gated on each service toggle (`cfg.jellyfin.enable`, `cfg.emby.enable`, `cfg.wizarr.enable`, `cfg.audiobookshelf.enable`, `cfg.dispatcharr.enable`, `config.services.monitoring.enable`). Vhosts use fixed names (`jellyfin`, `emby`, `invites`, `books`, `iptv`, `grafana`) under `${cfg.domainBase}` — note Dispatcharr is `iptv.<domainBase>`, not `dispatcharr.<domainBase>`. The TLS line is `<none>`, `tls internal`, or a provided cert/key depending on `tls.certFile`/`tls.keyFile`/`tls.pkcs12File`/`tlsMode`. If you add a new web-facing service, add its block here — there is no abstraction to extend.
 
 ### Nanitor enrollment override (do not remove without checking upstream)
 
 `modules/nanitor-agent-override.nix` uses `lib.mkForce` to replace the upstream `systemd.services.nanitor-agent.preStart`. The upstream module writes the enrollment key as `JWT\nSIGNATURE`, but nanitor-agent v7 requires `JWT\n+\nSIGNATURE`. The override detects keys containing ` + ` and reformats them; keys without the separator pass through unchanged (backward compatible).
 
-It is imported per-host (not globally), currently only by `hosts/T29769/default.nix`. The upstream issue is tracked at https://github.com/kd2flz/nanitor-agent/issues/9 — only remove this override after confirming the fix is in `flake.lock`.
+It is imported per-host (not globally), currently by every host that enables Nanitor. The upstream issue is tracked at https://github.com/kd2flz/nanitor-agent/issues/9 — only remove this override after confirming the fix is in `flake.lock`.
 
 ### Quest KACE AMP agent (`services.mediaServer.kace.*`)
 
@@ -141,7 +143,7 @@ The `kace-ampagent` flake input (`github:kd2flz/kace-ampagent/main`) provides `k
 - `kace.hostFile` (nullable path, default `null`, **no fallback/shared default across hosts**) — path to a file containing the SMA host, read via `cat` at activation **runtime** by the upstream module rather than interpolated at eval time, so the hostname never enters the Nix store or a `.drv`. Must point at a per-host sops secret.
 - `kace.packageUrl` (nullable string, default `null`) — a plain string, not a secret (a public tarball URL bakes into the derivation/`.drv` via `fetchurl` regardless of how it's sourced, so routing it through sops would only force impure eval for no benefit).
 
-**Why `hostFile` has no default, unlike Nanitor's shared `nanitor_enroll_token`/`nanitor_endpoint`:** all current hosts happen to point at the same kbox server (`kbox.ccistack.com`), but a future host could be a different KACE organization/site. Each host therefore declares its **own** suffixed secret (`kace_host_<host>`, matching the `media_tls_pk12_<suffix>` / `emby_api_key_<suffix>` per-host-suffix convention) rather than a single shared key — copy-pasting the value across hosts today doesn't lock you into sharing it later.
+**Why `hostFile` has no default, unlike Nanitor's shared `nanitor_enroll_token`/`nanitor_endpoint`:** all current hosts happen to point at the same kbox server (`kbox.ccistack.com`), but a future host could be a different KACE organization/site. Each host should declare its **own** suffixed secret (`kace_host_<host>`, matching the `media_tls_pk12_<suffix>` / `emby_api_key_<suffix>` per-host-suffix convention) rather than a single shared key — copy-pasting the value across hosts today doesn't lock you into sharing it later. The current `P32338` and `T29769` configs both use the legacy `kace_host_t29769` secret; do not copy that pattern to new hosts.
 
 **To add KACE to a host:**
 1. Add the secret (run inside `nix develop`):
@@ -164,18 +166,22 @@ An assertion in `modules/media-server.nix` fails eval with a clear message if `k
 
 ### Secrets flow
 
-`secrets/secrets.yaml` is encrypted with age via sops. Each NixOS host decrypts at boot using its `/etc/ssh/ssh_host_ed25519_key` (set per-host as `sops.age.sshKeyPaths`). Adding a new host requires:
+`secrets/secrets.yaml` is encrypted with age via sops. Each NixOS host with a recipient in `.sops.yaml` decrypts at boot using its `/etc/ssh/ssh_host_ed25519_key` (set per-host as `sops.age.sshKeyPaths`). Adding a new host requires:
 1. Append the host's age-converted ssh key to `.sops.yaml`
 2. Run `sops updatekeys secrets/secrets.yaml` to re-encrypt the DEK for the new recipient
 3. Commit
 
-The host can't decrypt until step 2 runs and the result is pushed.
+The host can't decrypt until step 2 runs and the result is pushed. Current caveat: `P32338`
+declares sops secrets and `sops.age.sshKeyPaths` but has no matching recipient in `.sops.yaml`;
+add its host key recipient and re-run `sops updatekeys` before relying on that host's secrets.
 
 ### Adding or replacing a wildcard TLS certificate (PKCS#12)
 
 The module supports two TLS modes for Caddy vhosts, set via `services.mediaServer.tlsMode`:
-- `"internal"` (default) — Caddy's internal CA, self-signed. Fine for LAN/`.community.int` domains.
-- `"none"` — plain HTTP (no encryption).
+- `"none"` (default) — plain HTTP (no encryption).
+- `"internal"` — Caddy's internal CA, self-signed. Fine for LAN/`.community.int` domains.
+
+`tls.certFile`/`tls.keyFile` or `tls.pkcs12File`/`tls.pkcs12PasswordFile` override the mode with a provided certificate.
 
 For public-facing hosts, use a **wildcard PKCS#12 cert** stored in sops. The module auto-extracts PEM cert+key at boot via the `extract-media-tls` activation script.
 
@@ -215,7 +221,7 @@ For public-facing hosts, use a **wildcard PKCS#12 cert** stored in sops. The mod
    sops set secrets/secrets.yaml '["media_tls_pk12_pass"]' '"your-password"'
    ```
 
-**Secret naming convention:** Use `media_tls_pk12_<suffix>` for each host's base64-encoded cert (e.g., `media_tls_pk12_hws`, `media_tls_pk12_bel`) and a shared `media_tls_pk12_pass` if the password is common. If a host has a unique password, create a host-specific password secret too.
+**Secret naming convention:** Use `media_tls_pk12_<suffix>` for each host's base64-encoded cert (e.g., `media_tls_pk12_hws`) and a shared `media_tls_pk12_pass` if the password is common. `P27691` still uses the legacy unsuffixed `media_tls_pk12` secret; new hosts should use a suffixed key. If a host has a unique password, create a host-specific password secret too.
 
 **To verify extraction works locally:**
 ```bash
@@ -242,7 +248,7 @@ When `emby.enable = true` and `emby.apiKeyFile` is set, a Python exporter runs a
 - `emby_sessions_playing` — sessions currently playing
 - `emby_sessions_transcoding` — sessions being transcoded
 - `emby_sessions_hw_decode` / `emby_sessions_hw_encode` — hardware codec usage
-- `emby_session_info` — per-session labels (user, device, client)
+- `emby_session_info` — per-session labels (user, device, client, device ID, per-session transcode/HW flags)
 
 **To set up:**
 
@@ -275,7 +281,7 @@ A Grafana dashboard **"Emby Sessions"** is auto-provisioned with panels for sess
 
 `packages/live-sports-epg/` is a standalone Node.js package (pure ESM, no npm dependencies) that turns a dynamic live-sports M3U playlist into XMLTV EPG data for Dispatcharr. It periodically downloads the configured M3U, filters to `Live-Games` entries, matches each stream (e.g. `"Reds @ Cubs-A"`) against ESPN's free public scoreboard API using a curated team-alias table plus fuzzy matching, and writes a valid XMLTV file — served on an HTTP port and/or to disk. Matched-but-not-yet-started games get an "Upcoming:" placeholder programme filling the gap to kickoff so the guide grid never shows a blank slot. It also now emits appropriate team logos (home team for home feed, away team for away feed) for each channel and programme, and appends the broadcast feed type (e.g. `(Away Broadcast)`) to programme titles. See `packages/live-sports-epg/README.md` for the full design and `node --test packages/live-sports-epg/test/*.test.js` to run its unit/integration tests. The real systemd wiring is covered by the offline NixOS VM check `checks.<system>.live-sports-epg-e2e` (`nix build .#checks.x86_64-linux.live-sports-epg-e2e`), which serves a fixture M3U + stubbed ESPN API on loopback via the `ESPN_BASE_URL` override.
 
-Enabled via `services.mediaServer.liveSportsEpg` in `modules/media-server.nix`. It runs as a plain systemd service (`live-sports-epg.service`, user `live-sports-epg`) — no container — since the package has no compiled dependencies.
+Enabled via `services.mediaServer.liveSportsEpg` in `modules/media-server.nix`. It runs as a plain systemd service (`live-sports-epg.service`, user `live-sports-epg`) — no container — since the package has no compiled dependencies. A oneshot `live-sports-epg-env.service` renders the sops-backed M3U URL into `/run/live-sports-epg/env` before the main service starts.
 
 **Important:** the M3U URL must point at **Dispatcharr's own M3U export**
 (`http://127.0.0.1:9191/output/m3u/<profile>?tvg_id_source=tvg_id`), *not*
@@ -314,7 +320,7 @@ wipes channel groups thinking the truncated list is authoritative. See the
    ```
 4. Point Dispatcharr's EPG source at `http://127.0.0.1:8098/epg.xml` (default `listenPort`) on the same host.
 
-**Options** (all under `services.mediaServer.liveSportsEpg`): `listenPort` (default `8098`), `refreshMinutes` (default `5`), `lookAheadDays` (default `7`), `sports` (default all supported leagues), `upcoming` (default `true`), `upcomingMaxHours` (default unset = no cap).
+**Options** (all under `services.mediaServer.liveSportsEpg`): `listenHost` (default `127.0.0.1`), `listenPort` (default `8098`), `refreshMinutes` (default `5`), `lookAheadDays` (default `7`), `sports` (default all supported leagues), `upcoming` (default `true`), `upcomingMaxHours` (default unset = no cap), `logLevel` (default `info`).
 
 Uses one M3U provider per host by design — if a host needs to aggregate multiple sports IPTV providers, wire multiple instances of the systemd service manually rather than extending this module (matches the package's stated single-tenant limitation).
 
@@ -322,21 +328,26 @@ Uses one M3U provider per host by design — if a host needs to aggregate multip
 
 | Service | Port | Notes |
 |---------|------|-------|
-| Jellyfin | 8096 | Media server (video/music) |
+| Jellyfin | 8096 | Media server (video/music), when enabled |
+| Emby | 8096 | Podman container, alternative to Jellyfin; exporter on 8097 |
 | Audiobookshelf | 13378 | Audiobook server |
 | Wizarr | 5690 | Invitation management |
+| Dispatcharr | 9191 | IPTV stream manager, when enabled |
+| live-sports-epg | 8098 | XMLTV generator, when enabled |
 | Caddy | 80/443 | Reverse proxy |
 | Grafana | 3000 | Dashboards (loopback only) |
 | Prometheus | 9001 | Metrics (loopback only) |
+| Alertmanager | 9093 | Loopback only; not the main Grafana alert path |
+| Comin exporter | 4243 | Loopback metrics |
 | Comin | — | GitOps agent |
 
 ## Conventions worth knowing
 
 - New module options go under `services.mediaServer.<name>.enable` (and friends) in `modules/media-server.nix`, then implementation in the same file's `config` block. Don't create one-module-per-service unless it's substantial — the existing module is intentionally a single grab-bag.
-- Wizarr has both an upstream NixOS module and a local podman-based fallback; the fallback is gated with `lib.mkIf (cfg.wizarr.enable && !(config.services.wizarr.enable or false))` so it disengages if upstream support lands.
-- Grafana alerts are managed declaratively under `services.grafana.provision.alerting.rules.settings` in `modules/monitoring.nix`, *not* via Prometheus Alertmanager. Datasource UID `PBFA97CFB590B2093` is hardcoded — reuse it when adding rules.
-- Grafana binds to `127.0.0.1:3000` (loopback only); Caddy proxies it externally. `admin_password` and `secret_key` are read from sops secrets via Grafana file providers.
-- Media directories (`/srv/media/{music,video,audiobooks}`) are created manually one-time per host (see README), not by tmpfiles.
+- Wizarr uses a local Podman-based implementation here; it is gated with `lib.mkIf (cfg.wizarr.enable && !(config.services.wizarr.enable or false))` so it disengages if an upstream module is enabled.
+- Grafana alerts are managed declaratively under `services.grafana.provision.alerting.rules.settings` in `modules/monitoring.nix`; Prometheus Alertmanager is enabled on loopback with an empty default receiver, so it is not the main alert path. Datasource UID `PBFA97CFB590B2093` is hardcoded — reuse it when adding rules.
+- Grafana binds to `127.0.0.1:3000` (loopback only); Caddy proxies it externally. `admin_password` and `secret_key` are read from sops secrets via Grafana's `$__file{}` config interpolation.
+- Media directories (`/srv/media/{music,video,audiobooks}`) are created manually one-time per host (see README); the module also declares tmpfiles rules for those paths so they can be recreated if missing.
 
 ## Code Style
 
@@ -367,16 +378,18 @@ fileSystems."/srv/media" =
   };
 ```
 
-**`default.nix`** — set these options (module header needs `config` in scope, e.g. `{ pkgs, lib, config, ... }:`, if you wire up KACE or per-host sops secrets):
+**`default.nix`** — set these options (include `config` in the function args, e.g. `{ pkgs, lib, config, ... }:`, if you wire up KACE or per-host sops secrets):
 ```nix
 networking.hostName = "<hostname>";       # must match directory name
 time.timeZone = "America/New_York";
 boot.loader.systemd-boot.enable = true;   # or grub for legacy BIOS
 sops.age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
 services.monitoring.enable = true;
+# services.monitoring.enableDeadManSwitch = true; # requires deadManURLFile below
+# services.monitoring.deadManURLFile = config.sops.secrets.deadman_url_<host>.path;
 services.mediaServer = {
   enable = true;
-  domainBase = "<domain>";                # e.g. "media-hws.ccistack.com"
+  domainBase = "<domain>";                # base domain, e.g. "media.example.com"
   tlsMode = "internal";
   gpu = "intel";                          # or "nvidia" or "none"
   paths = { root = "/srv/media"; ... };
@@ -387,22 +400,25 @@ services.mediaServer = {
   nanitor.enable = true;
 };
 ```
-For KACE, see "Quest KACE AMP agent" above — it needs its own per-host sops secret (`kace_host_<host>`), there is no shared default.
+For KACE, see "Quest KACE AMP agent" above — it needs its own per-host sops secret (`kace_host_<host>`), there is no shared default. The dead-man switch is optional: the service/timer exist only when both `enableDeadManSwitch` and `deadManURLFile` are set.
 
-For NVIDIA GPUs, add `nixpkgs.config.cudaCapabilities` (match existing hosts or run `nix-smi --query-gpu=compute_cap`). The module auto-enables `hardware.nvidia-container-toolkit` for Podman GPU passthrough.
+For NVIDIA GPUs, add `nixpkgs.config.cudaCapabilities` (match existing hosts or run `nvidia-smi --query-gpu=compute_cap`). The module auto-enables `hardware.nvidia-container-toolkit` for Podman GPU passthrough. Pascal cards use `nvidiaPackages.legacy_580`; pre-Pascal cards use `nvidiaPackages.legacy_470`.
+
 For wildcard TLS, add `sops.secrets.media_tls_pk12_<suffix>` using a host-specific suffix and wire to `tls.pkcs12File`/`tls.pkcs12PasswordFile`. See "Adding or replacing a wildcard TLS certificate" below.
 
 ### 3. Register the host's age key
 
-Append to `.sops.yaml`:
+Append the host's age recipient and add it to the existing recipient list in `.sops.yaml` (do not replace the admin or other hosts):
 ```yaml
 keys:
-    - &<hostname> <age-key>
+    - &admin ssh-ed25519 AAAAC3...       # existing admin recipient
+    - &<hostname> <age-key>             # new host
 creation_rules:
     - path_regex: secrets/[^/]+\.yaml$
       key_groups:
           - age:
-                - *<hostname>
+                - *admin
+                - *<hostname>           # add alongside existing host recipients
 ```
 
 Re-encrypt secrets: `sops updatekeys secrets/secrets.yaml` (inside `nix develop`)
@@ -496,7 +512,7 @@ When the agent proposes a code change:
 
 ### PR checks and reboot gate
 
-`.github/workflows/pr-checks.yml` runs on every PR:
+`.github/workflows/pr-checks.yml` runs on PRs targeting `main` or `dev`:
 
 - `tests`: `nix flake check`, Node package tests, and `tests/*.sh`.
 - `deploy-impact`: runs `scripts/change-impact.sh <base> <head>`, which evals every host at the head revision and the PR's merge base (no builds) and posts a PR comment listing, per host, whether kernel/initrd/kernel-modules/NVIDIA userspace changed (**reboot required**), which systemd units will restart, and whether `.sops.yaml`/`secrets/` changed. If any host needs a reboot the check **fails** until the PR carries the `approved-for-downtime` label; add it only when a maintenance window is agreed. Service restarts and secrets changes are warnings only.
@@ -515,5 +531,5 @@ To make this a hard gate, require both checks in the `main` branch-protection ru
 ## Common mistakes to avoid
 
 - **Do not "fix" problems that were already fixed.** Check `git log` and verify the current state of the file, not just the issue body. The issue body is a snapshot; the codebase may have already moved.
-- **Understand the architecture before touching firewall/networking.** Caddy reverse-proxies all web services on localhost. Opening firewall ports for a service is only needed for direct client connections, not for proxied access through Caddy on ports 80/443. The upstream NixOS service module's `openFirewall` option already handles port opening — do not duplicate it in the module's own `network.firewall.allowedTCPPorts`.
+- **Understand the architecture before touching firewall/networking.** Caddy reverse-proxies all web services on localhost. Opening firewall ports for a service is only needed for direct client connections, not for proxied access through Caddy on ports 80/443. The module opens Emby/Wizarr/live-sports-epg ports directly in `network.firewall.allowedTCPPorts`; upstream `openFirewall` options already handle Jellyfin/Audiobookshelf. Do not duplicate those upstream ports.
 - **Do not guess.** If the root cause is unclear, ask the user rather than making assumptions.

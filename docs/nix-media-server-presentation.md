@@ -80,13 +80,13 @@ A **NixOS flake** that builds multi-site media servers:
 |-------|--------|
 | OS | NixOS — declarative, atomic generations, rollback |
 | Apply | **Comin** — pull-based GitOps agent |
-| Secrets | **sops-nix** (age, per-host SSH keys) |
-| Storage | **BTRFS RAID1** + Samba |
+| Secrets | **sops-nix** (age, per-host SSH keys where registered) |
+| Storage | **BTRFS RAID1** + Samba where configured |
 | Media | Jellyfin / Emby, Audiobookshelf, Wizarr, Dispatcharr |
 | Observability | Prometheus + Grafana + dead-man switch |
 | Fleet | Nanitor + Quest KACE |
 
-> Pushing to the right branch **is** the deploy. There is no pipeline.
+> Pushing to the right branch **is** the deploy. There is no central deploy pipeline.
 
 <!--
 [0:50] The map. `flake.lock` pins nixpkgs and every input, so a rebuild is
@@ -102,7 +102,7 @@ reproducible; each rebuild is a new generation you can roll back at boot.
 ```text
 flake.nix          # discovers hosts; wires modules + sops + comin
 modules/
-  common.nix       # SSH, admin user, Podman, GC, auto-reboot, time servers
+  common.nix       # SSH, admin user, Podman, GC, auto-reboot, NetworkManager/Avahi, GNOME
   media-server.nix # services.mediaServer.* — the big option tree
   monitoring.nix   # Prometheus, Grafana, exporters, alert rules
 hosts/<host>/
@@ -146,10 +146,10 @@ config key at runtime, so a directory-name mismatch silently pulls the wrong con
 
 ## Storage & file access
 
-- `/srv/media`: two-disk **BTRFS RAID1** — data *and* metadata mirrored
+- Where configured, `/srv/media` is two-disk **BTRFS RAID1** — data *and* metadata mirrored
 - Mount options `compress=zstd nofail autodefrag`; **`nofail`** means it still boots without a drive
-- Monthly `btrfs.autoScrub` + `smartd` for integrity and drive health
-- Failover is online: `btrfs replace start /dev/disk/by-id/<new> /srv/media`
+- Monthly `btrfs.autoScrub` (on RAID hosts) + `smartd` for integrity and drive health
+- Failover is online: `btrfs replace start /dev/disk/by-id/<old> /dev/disk/by-id/<new> /srv/media`
 
 **Samba** — how files get onto the array:
 - One writable `media` share, **SMB3 minimum**, `smb encrypt = required`
@@ -165,7 +165,7 @@ posture: mirroring, checksums, scheduled scrubs, SMART, and nofail.
 
 ## Caddy: reverse proxy & TLS
 
-Caddy is the **single ingress** — every service binds to `127.0.0.1`, Caddy fronts it on `:80/:443`.
+Caddy is the **main vhost ingress** on `:80/:443`; monitoring endpoints bind to `127.0.0.1`, but several media services (Emby/Wizarr/Dispatcharr host networking and Audiobookshelf on `13378`) also listen directly.
 
 - Vhosts are rendered **conditionally** per enabled service: `jellyfin.<domainBase>`, `books.<domainBase>`, `invites.<domainBase>`, `grafana.<domainBase>`, …
 - Adding a web-facing service means adding one vhost block — there is no abstraction above it.
@@ -182,8 +182,8 @@ tls.pkcs12PasswordFile = config.sops.secrets.media_tls_pk12_pass.path;
 
 <!--
 [2:20] The wildcard cert is base64'd into sops; an activation script extracts PEM
-cert+key before systemd starts. Because everything else is loopback-only, Caddy is
-also effectively the access boundary — which is why Grafana/Prometheus never bind to 0.0.0.0.
+cert+key before systemd starts. Caddy is the main vhost entry point, while Emby/Wizarr/Dispatcharr/Audiobookshelf
+are also exposed directly; monitoring endpoints stay loopback-only, so Grafana/Prometheus never bind to 0.0.0.0.
 -->
 
 ---
@@ -206,7 +206,7 @@ Comin can activate a generation but **cannot reboot** — so `common.nix` adds
 `nixos-auto-reboot`: it compares booted vs. built kernel/initrd and reboots only in
 the **03:00–05:00** window (wall message, 1-minute grace, cancellable).
 
-**PR gate:** every PR runs `nix flake check`, the unit/shell tests, and
+**PR gate:** PRs targeting `main` or `dev` run `nix flake check`, the unit/shell tests, and
 `scripts/change-impact.sh`, which diffs each host's evaluated config and flags
 kernel/initrd/NVIDIA changes (reboot) and unit restarts. A reboot-class change
 fails the check until the PR is labelled `approved-for-downtime`.
@@ -226,7 +226,7 @@ land in the store but never take effect until someone reboots.
 ## Secrets: sops-nix
 
 - Encrypted `secrets/secrets.yaml` — **safe to commit**
-- Each host decrypts at boot with its **SSH host key**; nothing shared to distribute
+- Each host with a registered age recipient decrypts at boot with its **SSH host key**; `P32338` still needs its recipient added
 - **Per-host by convention**: `emby_api_key_<suffix>`, `media_tls_pk12_<suffix>`, `kace_host_<host>`
 - Add a host → add its age key to `.sops.yaml` → `sops updatekeys`
 - Rendered to `/run/*` env files at start — **never** interpolated into the Nix store
@@ -241,9 +241,9 @@ a future host may be a different site/organization, so we don't share keys by de
 
 ## Monitoring & the dead-man switch
 
-- Exporters: node, smartctl, caddy, plus per-service probes
+- Exporters: node, smartctl, blackbox, Comin, plus per-service probes; Caddy has a scrape target but HTTP metrics are not currently enabled
 - **Prometheus** `127.0.0.1:9001` · **Grafana** `127.0.0.1:3000` (loopback only, Caddy-proxied)
-- Alerts declared in `monitoring.nix`: CPU/memory, disk >90%, Jellyfin/Emby/Audiobookshelf/Comin down
+- Alerts declared in `monitoring.nix`: CPU/memory, disk >90%, Jellyfin/Emby/Audiobookshelf/Comin/Dispatcharr/live-EPG down, NVIDIA health
 - **Dead-man switch** — covers "the whole host is gone":
 
 ```nix
@@ -251,11 +251,11 @@ services.monitoring.enableDeadManSwitch = true;
 services.monitoring.deadManURLFile = config.sops.secrets.deadman_url_<host>.path;
 ```
 
-A timer pings Healthchecks.io every minute; if the pings stop, the *absence* alerts you.
+A timer pings the heartbeat URL every 30 seconds at `:30`; if the pings stop, the *absence* alerts you.
 
 <!--
 [3:50] Internal alerts are push-blind: Grafana can't report its own host being down.
-The external heartbeat turns silence into a notification. Everything binds to localhost.
+The external heartbeat turns silence into a notification. Monitoring endpoints bind to loopback.
 -->
 
 ---
@@ -305,7 +305,7 @@ driver and matched CUDA capabilities.
 ## Dispatcharr, EPG & reconciliation
 
 - **Dispatcharr** manages IPTV sources, channels, EPG, and VOD — containerized
-- **EPG auto-match** timer keeps new channels mapped (default: every 15 min)
+- **EPG auto-match** timer keeps new channels mapped (disabled by default; 15 min when enabled)
 - **live-sports-epg** reads *Dispatcharr's own* M3U, matches games against ESPN's free API
   (team aliases + fuzzy matching), and emits XMLTV with logos and "Upcoming:" placeholders
 
