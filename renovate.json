@@ -4,6 +4,9 @@
     "config:recommended"
   ],
   "description": "Renovate config: bumps OCI image pins in Nix files. flake.lock is owned by Dependabot (package-ecosystem nix) to avoid duplicate PRs.",
+  "baseBranches": [
+    "dev"
+  ],
   "nix": {
     "enabled": false
   },
