@@ -633,7 +633,7 @@ in
       ];
 
       virtualisation.oci-containers.containers.wizarr = lib.mkIf (cfg.wizarr.enable && !(config.services.wizarr.enable or false)) {
-          image = "ghcr.io/wizarrrr/wizarr:latest";
+          image = "ghcr.io/wizarrrr/wizarr:v2026.12.0";
 
           volumes = [
             "/var/wizarr:/data"
