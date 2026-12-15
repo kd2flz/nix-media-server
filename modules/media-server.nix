@@ -646,8 +646,8 @@ in
             PUID = "999";
             PGID = "999";
             TZ = config.time.timeZone or "UTC";
-            # Caddy (same host) is the only intended client. Loopback-only stops
-            # direct LAN access, so trusting X-Forwarded-For cannot be spoofed.
+            # The image still binds 0.0.0.0:5690 (WIZARR_HOST is not honoured), so
+            # the firewall must keep 5690 closed. Caddy is the only intended client.
             WIZARR_HOST = "127.0.0.1";
             TRUST_PROXY_HEADERS = "true";
             DISABLE_BUILTIN_AUTH = "false";

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Wizarr must sit behind Caddy only: bound to loopback, port closed in the
-# firewall, and X-Forwarded-For trusted. Trusting the header while the port is
-# reachable from the LAN would let clients spoof their IP and bypass rate limits.
+# Wizarr must stay reachable only through Caddy. The image binds 0.0.0.0:5690
+# (WIZARR_HOST is ignored), so the firewall must keep 5690 closed. Trusting
+# X-Forwarded-For while 5690 is reachable from the LAN would let clients spoof
+# their IP and bypass rate limits.
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 f="$repo/modules/media-server.nix"
@@ -10,4 +11,4 @@ grep -q 'TRUST_PROXY_HEADERS = "true";' "$f" || { echo "FAIL: TRUST_PROXY_HEADER
 if grep -q 'wizarr.enable \] \[ 5690 \]\|wizarr.enable \[ 5690 \]' "$f"; then
   echo "FAIL: port 5690 is still opened in the firewall" >&2; exit 1
 fi
-echo "ok: Wizarr is loopback-only and trusts the proxy"
+echo "ok: TRUST_PROXY_HEADERS on, port 5690 closed in firewall (reachable only via Caddy)"
