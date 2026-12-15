@@ -646,7 +646,10 @@ in
             PUID = "999";
             PGID = "999";
             TZ = config.time.timeZone or "UTC";
-            WIZARR_HOST = "0.0.0.0";
+            # Caddy (same host) is the only intended client. Loopback-only stops
+            # direct LAN access, so trusting X-Forwarded-For cannot be spoofed.
+            WIZARR_HOST = "127.0.0.1";
+            TRUST_PROXY_HEADERS = "true";
             DISABLE_BUILTIN_AUTH = "false";
           };
 
@@ -996,7 +999,6 @@ services.nanitor-agent = lib.mkIf cfg.nanitor.enable {
       # Only open service-specific ports when those services are enabled.
       allowedTCPPorts = [ 80 443 ]
         ++ lib.optionals cfg.emby.enable [ 8096 ]
-        ++ lib.optionals cfg.wizarr.enable [ 5690 ]
         ++ lib.optionals cfg.liveSportsEpg.enable [ cfg.liveSportsEpg.listenPort ];
     };
 
