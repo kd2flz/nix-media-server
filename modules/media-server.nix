@@ -453,6 +453,13 @@ in
     # have `<EnableMetrics>false</EnableMetrics>` to flip; fresh installs can omit
     # the element entirely, so insert it before Jellyfin starts.
     systemd.services.jellyfin = lib.mkIf cfg.jellyfin.enable {
+      # Reduce Live TV startup delay; these starting points can be tuned.
+      # For analyzeduration, ffmpeg's M suffix means million microseconds.
+      environment = {
+        JELLYFIN_FFmpeg__analyzeduration = "3M";
+        JELLYFIN_FFmpeg__probesize = "100M";
+      };
+
       preStart = ''
         if [ -f /var/lib/jellyfin/config/system.xml ]; then
           if ${pkgs.gnugrep}/bin/grep -q '<EnableMetrics>' /var/lib/jellyfin/config/system.xml; then

@@ -55,6 +55,7 @@ for host in $hosts; do
        + row "epg sync timer"         sync    (tim ? "dispatcharr-epg-sync")
        + row "live-sports loopback"   epg     (svc ? "live-sports-epg" && svc."live-sports-epg".environment.LISTEN_HOST == "127.0.0.1")
        + row "jellyfin metrics fix"   ms.jellyfin.enable (has (svc.jellyfin.preStart or "") "<EnableMetrics>true</EnableMetrics>")
+       + row "jellyfin analysis window" ms.jellyfin.enable ((svc.jellyfin.environment.JELLYFIN_FFmpeg__analyzeduration or "") == "3M" && (svc.jellyfin.environment.JELLYFIN_FFmpeg__probesize or "") == "100M")
        + row "emby exporter service"  embyExp (svc ? "emby-exporter")
        + row "nvidia check service"   nvidia  (svc ? "nvidia-driver-check")
 
