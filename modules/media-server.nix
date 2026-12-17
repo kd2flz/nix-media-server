@@ -453,6 +453,13 @@ in
     # have `<EnableMetrics>false</EnableMetrics>` to flip; fresh installs can omit
     # the element entirely, so insert it before Jellyfin starts.
     systemd.services.jellyfin = lib.mkIf cfg.jellyfin.enable {
+      # Reduce Live TV startup delay; these starting points can be tuned.
+      # For analyzeduration, ffmpeg's M suffix means million microseconds.
+      environment = {
+        JELLYFIN_FFmpeg__analyzeduration = "3M";
+        JELLYFIN_FFmpeg__probesize = "100M";
+      };
+
       preStart = ''
         if [ -f /var/lib/jellyfin/config/system.xml ]; then
           if ${pkgs.gnugrep}/bin/grep -q '<EnableMetrics>' /var/lib/jellyfin/config/system.xml; then
@@ -646,7 +653,10 @@ in
             PUID = "999";
             PGID = "999";
             TZ = config.time.timeZone or "UTC";
-            WIZARR_HOST = "0.0.0.0";
+            # The image still binds 0.0.0.0:5690 (WIZARR_HOST is not honoured), so
+            # the firewall must keep 5690 closed. Caddy is the only intended client.
+            WIZARR_HOST = "127.0.0.1";
+            TRUST_PROXY_HEADERS = "true";
             DISABLE_BUILTIN_AUTH = "false";
           };
 
@@ -996,7 +1006,6 @@ services.nanitor-agent = lib.mkIf cfg.nanitor.enable {
       # Only open service-specific ports when those services are enabled.
       allowedTCPPorts = [ 80 443 ]
         ++ lib.optionals cfg.emby.enable [ 8096 ]
-        ++ lib.optionals cfg.wizarr.enable [ 5690 ]
         ++ lib.optionals cfg.liveSportsEpg.enable [ cfg.liveSportsEpg.listenPort ];
     };
 
