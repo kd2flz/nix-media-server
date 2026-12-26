@@ -1,5 +1,9 @@
 
 { config, lib, options, pkgs, ... }:
+let
+  # Age-based GC retention; also the freshness window the stale-profile guard uses.
+  gcRetentionDays = 10;
+in
 {
 
   # Enable SSH
@@ -15,8 +19,60 @@
   # Automatic Cleanup (Comin handles upgrades — only clean up old generations here)
   nix.gc.automatic = true;
   nix.gc.dates = "daily";
-  nix.gc.options = "--delete-older-than 10d";
+  nix.gc.options = "--delete-older-than ${toString gcRetentionDays}d";
   nix.settings.auto-optimise-store = true;
+
+  # Comin deploys into /nix/var/nix/profiles/system-profiles/comin-N and never
+  # advances the default `system` profile, so whatever generation that profile
+  # held at install time stays its "current" generation. `nix-collect-garbage
+  # --delete-older-than` never deletes a profile's current generation (and
+  # always keeps the newest generation older than the cutoff), so the stale
+  # closure — old rsync, kernel, drivers — would be pinned forever and show up
+  # in store-inventory vulnerability scans. Drop the profile before GC when it
+  # is provably not in use. Failure here must never block GC itself.
+  #
+  # Removed only when ALL hold:
+  #   - /run/current-system and /run/booted-system both resolve,
+  #   - the profile's current generation is neither of them,
+  #   - no generation link is newer than the GC retention window (so a recent
+  #     `nixos-rebuild switch` or `--rollback` is left alone).
+  # Comin's system-profiles/comin-* generations are never touched.
+  systemd.services.nix-gc.preStart = ''
+    prune_stale_system_profile() {
+      profiles=/nix/var/nix/profiles
+      sys="$profiles/system"
+
+      if [ ! -L "$sys" ]; then
+        echo "nix-gc: no system profile, nothing to prune"
+        return 0
+      fi
+
+      current="$(${pkgs.coreutils}/bin/readlink -f /run/current-system 2>/dev/null || true)"
+      booted="$(${pkgs.coreutils}/bin/readlink -f /run/booted-system 2>/dev/null || true)"
+      if [ ! -e "$current" ] || [ ! -e "$booted" ]; then
+        echo "nix-gc: cannot resolve running system, keeping system profile"
+        return 0
+      fi
+
+      live="$(${pkgs.coreutils}/bin/readlink -f "$sys" 2>/dev/null || true)"
+      if [ -z "$live" ] || [ "$live" = "$current" ] || [ "$live" = "$booted" ]; then
+        echo "nix-gc: system profile is in use, keeping it"
+        return 0
+      fi
+
+      recent="$(${pkgs.findutils}/bin/find "$profiles" -maxdepth 1 -name 'system-*-link' -mtime -${toString gcRetentionDays} -print)"
+      if [ -n "$recent" ]; then
+        echo "nix-gc: system profile has generations newer than ${toString gcRetentionDays}d, keeping it"
+        return 0
+      fi
+
+      echo "nix-gc: removing stale system profile (current generation $live is not running or booted)"
+      ${pkgs.findutils}/bin/find "$profiles" -maxdepth 1 -name 'system-*-link' -delete
+      ${pkgs.coreutils}/bin/rm -f "$sys"
+    }
+
+    prune_stale_system_profile || echo "nix-gc: stale system profile pruning failed, continuing with GC"
+  '';
 
   ########################################
   # Auto-reboot when NixOS requires it

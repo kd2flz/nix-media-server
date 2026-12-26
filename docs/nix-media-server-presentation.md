@@ -116,7 +116,7 @@ shared 90%, host files are the 10% that differs.
 
 <!--
 [0:50] The repo map. common.nix also holds SSH hardening, the admin user, and
-the daily Nix GC. Point worth landing: a host file ends up being a page of
+the daily Nix GC (which also prunes a stale default `system` profile that Comin never advances). Point worth landing: a host file ends up being a page of
 toggles, not a system.
 -->
 
