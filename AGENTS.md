@@ -129,6 +129,12 @@ For hosts with two drives mirroring `/srv/media`:
 
 `modules/media-server.nix` builds Caddy's `extraConfig` by string-concatenating site blocks gated on each service toggle (`cfg.jellyfin.enable`, `cfg.emby.enable`, `cfg.wizarr.enable`, `cfg.audiobookshelf.enable`, `cfg.dispatcharr.enable`, `config.services.monitoring.enable`). Vhosts use fixed names (`jellyfin`, `emby`, `invites`, `books`, `iptv`, `grafana`) under `${cfg.domainBase}` — note Dispatcharr is `iptv.<domainBase>`, not `dispatcharr.<domainBase>`. The TLS line is `<none>`, `tls internal`, or a provided cert/key depending on `tls.certFile`/`tls.keyFile`/`tls.pkcs12File`/`tlsMode`. If you add a new web-facing service, add its block here — there is no abstraction to extend.
 
+### Nix garbage collection and the stale `system` profile
+
+`modules/common.nix` runs a daily `nix-gc` with `--delete-older-than 10d`. Comin deploys into `/nix/var/nix/profiles/system-profiles/comin-N` and never advances the default `/nix/var/nix/profiles/system` profile, so that profile's install-time generation would stay a permanent GC root (Nix never deletes a profile's current generation, and always keeps the newest generation older than the cutoff). It pins an old closure — old kernel, drivers, and packages such as `rsync` — which store-inventory vulnerability scanners (Nanitor) then report even though the running system is patched.
+
+`systemd.services.nix-gc.preStart` therefore removes the `system` profile (symlink and `system-N-link` generations) before GC, **only** when `/run/current-system` and `/run/booted-system` both resolve, the profile's current generation is neither of them, and no generation link is newer than the retention window (so a `nixos-rebuild switch` or `--rollback` is left alone). It is non-fatal: a failure never blocks GC. Comin's own generations are never touched. Covered by `tests/gc-stale-profile-check.sh`. Retention of N previous Comin generations is a separate concern (age-based GC can leave only the current generation after 10 idle days).
+
 ### Nanitor enrollment override (do not remove without checking upstream)
 
 `modules/nanitor-agent-override.nix` uses `lib.mkForce` to replace the upstream `systemd.services.nanitor-agent.preStart`. The upstream module writes the enrollment key as `JWT\nSIGNATURE`, but nanitor-agent v7 requires `JWT\n+\nSIGNATURE`. The override detects keys containing ` + ` and reformats them; keys without the separator pass through unchanged (backward compatible).

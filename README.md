@@ -581,7 +581,7 @@ Every change ships with the test that would catch its failure mode; see "Testing
 *   **Hands-off deploys:** Push to Git; hosts pull and apply.
 *   **Reproducible:** Flakes pin inputs; every change is versioned.
 *   **Testing branches per host:** Trial changes on a sandbox, then promote.
-*   **Rollbacks:** NixOS generations remain available; roll back at boot or with `--rollback`.
+*   **Rollbacks:** NixOS generations remain available; roll back at boot or with `--rollback`. Comin generations (`system-profiles/comin-*`) are kept for 10 days by the daily Nix GC; a stale default `system` profile (see "Nix garbage collection" in `AGENTS.md`) is not a supported rollback target and is pruned automatically.
 
 ***
 
