@@ -5,10 +5,12 @@
 #
 #   scripts/change-impact.sh <base-rev> <head-rev>   (default: origin/main HEAD)
 #
-# The comparison starts at the merge base of the two revisions, not at the base
-# tip. A base branch can contain commits that were never merged back into the
-# head branch (e.g. a main-only hotfix); diffing tips would report those as
-# reversions and invent restarts/reboots that the change does not introduce.
+# The comparison is against what the merge would deploy: a simulated merge of
+# base and head (git merge-tree --write-tree), compared to the base tip. This
+# avoids reporting base-branch changes as new restarts/reboots when the same
+# content lands on head as a cherry-pick (issue #141), while keeping the
+# merge-base protection from d470130 for base-only commits. If merge-tree
+# reports conflicts, falls back to comparing merge-base against head.
 #
 # Writes a Markdown report to stdout. Exit codes:
 #   0  no reboot-class change
@@ -22,6 +24,21 @@ repo="${CHANGE_IMPACT_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 base="$(git -C "$repo" rev-parse "${1:-origin/main}")"
 head="$(git -C "$repo" rev-parse "${2:-HEAD}")"
 compare_base="$(git -C "$repo" merge-base "$base" "$head")"
+compare_rev="$compare_base"
+head_rev="$head"
+merge_note=""
+if merge_tree_out="$(git -C "$repo" merge-tree --write-tree "$base" "$head" 2>/dev/null)"; then
+  merge_tree="$(printf '%s\n' "$merge_tree_out" | head -n1)"
+  if [ -n "$merge_tree" ]; then
+    simulated="$(git -C "$repo" commit-tree "$merge_tree" -p "$base" -p "$head" -m "simulated merge")"
+    compare_rev="$base"
+    head_rev="$simulated"
+  else
+    merge_note="merge-tree produced no tree; falling back to merge-base comparison."
+  fi
+else
+  merge_note="merge-tree reported conflicts; falling back to merge-base comparison."
+fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -59,13 +76,17 @@ reboot_hosts=0
     echo "> \`${base:0:7}\` is not an ancestor of the head; comparing from merge base \`${compare_base:0:7}\` so base-branch-only commits are not treated as reversions."
     echo
   fi
+  if [ -n "$merge_note" ]; then
+    echo "> $merge_note"
+    echo
+  fi
   for host in $hosts; do
-    if ! snapshot "$compare_base" "$host" > "$tmp/$host.base" 2>/dev/null; then
+    if ! snapshot "$compare_rev" "$host" > "$tmp/$host.base" 2>/dev/null; then
       echo "### $host: not evaluable at base (new host?), skipped"
       echo
       continue
     fi
-    snapshot "$head" "$host" > "$tmp/$host.head"
+    snapshot "$head_rev" "$host" > "$tmp/$host.head"
 
     boot_changed="$(join -t $'\t' -j1 \
       <(awk -F'\t' '$1=="boot"{print $2"\t"$3}' "$tmp/$host.base") \
@@ -102,7 +123,7 @@ reboot_hosts=0
     fi
   done
 
-  secrets="$(git -C "$repo" diff --name-only "$compare_base" "$head" -- .sops.yaml secrets/)"
+  secrets="$(git -C "$repo" diff --name-only "$compare_rev" "$head_rev" -- .sops.yaml secrets/)"
   if [ -n "$secrets" ]; then
     echo "### Warning: secrets/host-key files changed"
     echo
