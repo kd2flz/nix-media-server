@@ -5,10 +5,20 @@
 #
 #   scripts/change-impact.sh <base-rev> <head-rev>   (default: origin/main HEAD)
 #
-# The comparison starts at the merge base of the two revisions, not at the base
-# tip. A base branch can contain commits that were never merged back into the
-# head branch (e.g. a main-only hotfix); diffing tips would report those as
-# reversions and invent restarts/reboots that the change does not introduce.
+# The comparison is against what the merge would deploy: a simulated merge of
+# base and head (git merge-tree --write-tree), compared to the base tip. This
+# avoids reporting base-branch changes as new restarts/reboots when the same
+# content lands on head as a cherry-pick (issue #141), while keeping the
+# merge-base protection from d470130 for base-only commits.
+#
+# If the merge has conflicts, or the simulated commit cannot be created, the
+# script falls back to comparing the merge base against head and says so in
+# the report.
+#
+# Side effect: merge-tree and commit-tree write unreferenced objects into the
+# repo's object store (git gc removes them). The simulated commit uses fixed
+# author and committer identity, so it does not depend on the caller's git
+# config.
 #
 # Writes a Markdown report to stdout. Exit codes:
 #   0  no reboot-class change
@@ -22,6 +32,34 @@ repo="${CHANGE_IMPACT_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 base="$(git -C "$repo" rev-parse "${1:-origin/main}")"
 head="$(git -C "$repo" rev-parse "${2:-HEAD}")"
 compare_base="$(git -C "$repo" merge-base "$base" "$head")"
+
+# Defaults: the merge-base comparison. Replaced below only if the simulated
+# merge succeeds.
+compare_rev="$compare_base"
+head_rev="$head"
+report_from="$compare_base"
+report_to="$head"
+merge_mode="fallback"   # simulated | conflict | error
+
+if merge_tree_out="$(git -C "$repo" merge-tree --write-tree "$base" "$head" 2>/dev/null)"; then
+  merge_tree="$(printf '%s\n' "$merge_tree_out" | head -n1)"
+  if [ -n "$merge_tree" ] && simulated="$(
+       GIT_AUTHOR_NAME=deploy-impact GIT_AUTHOR_EMAIL=deploy-impact@localhost \
+       GIT_COMMITTER_NAME=deploy-impact GIT_COMMITTER_EMAIL=deploy-impact@localhost \
+       git -C "$repo" commit-tree "$merge_tree" -p "$base" -p "$head" -m "simulated merge"
+     )"; then
+    compare_rev="$base"
+    head_rev="$simulated"
+    report_from="$base"
+    report_to="$simulated"
+    merge_mode="simulated"
+  else
+    merge_mode="error"
+  fi
+else
+  merge_mode="conflict"
+fi
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -53,19 +91,29 @@ snapshot() {
 
 reboot_hosts=0
 {
-  echo "## Deploy impact: \`${compare_base:0:7}\` -> \`${head:0:7}\`"
+  echo "## Deploy impact: \`${report_from:0:7}\` -> \`${report_to:0:7}\`"
   echo
-  if [ "$compare_base" != "$base" ]; then
-    echo "> \`${base:0:7}\` is not an ancestor of the head; comparing from merge base \`${compare_base:0:7}\` so base-branch-only commits are not treated as reversions."
-    echo
-  fi
+  case "$merge_mode" in
+    simulated)
+      echo "> Comparing base tip \`${base:0:7}\` with a simulated merge of base and head, so base-branch changes that already reached head as cherry-picks are not reported."
+      echo
+      ;;
+    conflict)
+      echo "> The merge of base and head has conflicts, so this report falls back to merge base \`${compare_base:0:7}\` -> head. Base-branch-only commits may be reported as changes; check them by hand."
+      echo
+      ;;
+    error)
+      echo "> The simulated merge commit could not be created, so this report falls back to merge base \`${compare_base:0:7}\` -> head. Base-branch-only commits may be reported as changes; check them by hand."
+      echo
+      ;;
+  esac
   for host in $hosts; do
-    if ! snapshot "$compare_base" "$host" > "$tmp/$host.base" 2>/dev/null; then
+    if ! snapshot "$compare_rev" "$host" > "$tmp/$host.base" 2>/dev/null; then
       echo "### $host: not evaluable at base (new host?), skipped"
       echo
       continue
     fi
-    snapshot "$head" "$host" > "$tmp/$host.head"
+    snapshot "$head_rev" "$host" > "$tmp/$host.head"
 
     boot_changed="$(join -t $'\t' -j1 \
       <(awk -F'\t' '$1=="boot"{print $2"\t"$3}' "$tmp/$host.base") \
@@ -102,7 +150,7 @@ reboot_hosts=0
     fi
   done
 
-  secrets="$(git -C "$repo" diff --name-only "$compare_base" "$head" -- .sops.yaml secrets/)"
+  secrets="$(git -C "$repo" diff --name-only "$compare_rev" "$head_rev" -- .sops.yaml secrets/)"
   if [ -n "$secrets" ]; then
     echo "### Warning: secrets/host-key files changed"
     echo
